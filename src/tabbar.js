@@ -257,6 +257,38 @@ window.tabs.onMirror((frame) => {
   if (mirror && frame.id === mirror.id) mirror.img.src = `data:image/jpeg;base64,${frame.data}`;
 });
 
+// ---------- login com Google pelo navegador: progresso ----------
+// Enquanto a janela do Chrome/Edge está aberta (phase 'browser') e enquanto a sessão é
+// trazida (phase 'importing'), a aba mostra isto no lugar da página.
+
+function loginBox({ site, phase }) {
+  const box = document.createElement('div');
+  box.className = 'pin-box login-box';
+  const spinner = document.createElement('div');
+  spinner.className = 'spinner';
+  const h = document.createElement('h2');
+  const p = document.createElement('p');
+  if (phase === 'browser') {
+    h.textContent = `Entre no ${site} pela janela do navegador`;
+    p.textContent = 'O Google não permite login dentro do Multiverse, então o site abriu numa janela do Chrome (ou Edge). ' +
+      'Lá, use "Continuar com Google" e escolha a conta. Quando o site abrir já logado, feche a janela: ' +
+      'a sessão vem para esta aba.';
+    const buttons = document.createElement('div');
+    buttons.className = 'buttons';
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.textContent = 'Cancelar';
+    cancel.addEventListener('click', () => { cancel.disabled = true; window.tabs.cancelLogin(); });
+    buttons.append(cancel);
+    box.append(spinner, h, p, buttons);
+  } else {
+    h.textContent = 'Trazendo a sessão para a aba…';
+    p.textContent = `Só um instante: a aba abre o ${site} já logado.`;
+    box.append(spinner, h, p);
+  }
+  return box;
+}
+
 function closePinDialog() {
   pinRequest = null;
   window.tabs.setModal(false);
@@ -271,8 +303,10 @@ function renderPanel() {
   const lockedActive = owner && state.locked.includes(owner.id);
 
   const agentActive = active?.createdBy === 'agent';
+  const login = state.browserLogin?.id === state.activeId ? state.browserLogin : null;
   const key = pinRequest ? `${pinRequest.mode}:${pinRequest.id}`
     : lockedActive ? `unlock:${owner.id}`
+    : login ? `login:${login.id}:${login.phase}`
     : agentActive ? `mirror:${active.id}` : null;
   if (key === panelKey) return; // já está na tela certa: não apaga o que se digita
   panelKey = key;
@@ -285,6 +319,11 @@ function renderPanel() {
 
   if (key.startsWith('mirror:')) {
     buildMirror(active.id);
+    return;
+  }
+
+  if (key.startsWith('login:')) {
+    panel.append(loginBox(login));
     return;
   }
 

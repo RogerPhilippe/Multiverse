@@ -1,4 +1,4 @@
-const { app, BrowserWindow, WebContentsView, ipcMain, shell, Menu, dialog, session, clipboard } = require('electron');
+const { app, BrowserWindow, WebContentsView, ipcMain, shell, Menu, dialog, session, clipboard, screen } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
@@ -9,6 +9,14 @@ const { siteLoginInBrowser, cancelBrowserLogin } = require('./google-login');
 // os dados (logins) com o app instalado.
 if (!app.isPackaged) {
   app.setPath('userData', path.join(app.getPath('appData'), 'Multiverse Dev'));
+}
+
+// No Windows, o Chromium para de desenhar janelas que ficam cobertas por outra ou
+// minimizadas ("native occlusion"), e as abas (WebContentsView) às vezes não voltam a
+// desenhar: fica só o fundo escuro da janela até um redimensionamento ou reinício.
+// Acontecia, por exemplo, depois do login com Google, que abre o Chrome por cima.
+if (process.platform === 'win32') {
+  app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
 }
 
 // Uma instância por pasta de dados: abrir de novo só traz a janela para frente.
@@ -22,6 +30,39 @@ app.on('second-instance', () => {
   win.show();
   win.focus();
 });
+
+// ---------- registro (log) ----------
+// <dados>/multiverse.log: só o essencial para diagnosticar falhas no app instalado
+// (início/fim, quedas de processos, erros, servidor MCP, login pelo navegador).
+// Nada pessoal: sem nomes de contas, URLs completas (só o domínio), cookies ou tokens;
+// a pasta do usuário vira "~". Limite de 512 KB, com uma cópia anterior (.1).
+
+const LOG_MAX = 512 * 1024;
+const logFile = () => path.join(app.getPath('userData'), 'multiverse.log');
+const HOME = require('node:os').homedir();
+
+// Horário local com o fuso (ex.: 2026-11-30 14:23:51 -03:00).
+function localStamp(d = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  const off = -d.getTimezoneOffset();
+  const zone = `${off < 0 ? '-' : '+'}${pad(Math.floor(Math.abs(off) / 60))}:${pad(Math.abs(off) % 60)}`;
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ` +
+    `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())} ${zone}`;
+}
+
+function log(area, line) {
+  const text = String(line).split(HOME).join('~').replace(/\s+/g, ' ').slice(0, 500);
+  if (!app.isPackaged) console.log(`[${area}]`, text);
+  try {
+    const file = logFile();
+    if (fs.existsSync(file) && fs.statSync(file).size > LOG_MAX) fs.renameSync(file, `${file}.1`);
+    fs.appendFileSync(file, `${localStamp()} [${area}] ${text}\n`);
+  } catch {}
+}
+
+const errorText = (err) => `${err?.message ?? err}${err?.stack ? ` | ${err.stack.split('\n').slice(1, 3).map((s) => s.trim()).join(' | ')}` : ''}`;
+process.on('uncaughtException', (err) => log('erro', `não tratado: ${errorText(err)}`));
+process.on('unhandledRejection', (err) => log('erro', `promessa rejeitada: ${errorText(err)}`));
 
 const START_URL = 'https://claude.ai/';
 const MCP_DEFAULT_PORT = 47821;
@@ -229,6 +270,7 @@ function publicState() {
     children: children.map((c) => (locked.has(c.parentId) ? { ...c, title: undefined, url: undefined } : c)),
     locked: [...locked],
     mcp: { on: !!mcpServer, connected: mcpConnected },
+    browserLogin: browserLogin && { ...browserLogin },
     activeId: state.activeId,
     loading: [...loading],
   };
@@ -363,7 +405,7 @@ function placeView(id, view) {
     view.webContents.setFrameRate(id === state.activeId ? AGENT_FPS_MIRROR : AGENT_FPS_IDLE);
     return;
   }
-  const shown = id === state.activeId && !isLocked(id) && !modalOpen;
+  const shown = id === state.activeId && !isLocked(id) && !modalOpen && browserLogin?.id !== id;
   // Aba escondida no meio de uma ação do Claude Code fica na borda (veja withSurface).
   const x = !shown && surfaceUsers.has(view) ? width - 1 : 0;
   view.setBounds({ x, y: TAB_BAR_HEIGHT, width, height: Math.max(0, height - TAB_BAR_HEIGHT) });
@@ -376,7 +418,7 @@ function layout() {
   if (mirrorFocusId && !mirrorShown(mirrorFocusId)) blurMirror();
   // Bloqueada, com diálogo aberto ou filha do Claude Code (espelho), o foco vai para a barra.
   const active = views.get(state.activeId);
-  if (modalOpen || isLocked(state.activeId) || (active && isOffscreen(active))) {
+  if (modalOpen || isLocked(state.activeId) || browserLogin?.id === state.activeId || (active && isOffscreen(active))) {
     win.webContents.focus();
     if (active && isOffscreen(active) && !isLocked(state.activeId)) active.webContents.invalidate(); // 1º quadro do espelho já
   } else {
@@ -385,6 +427,25 @@ function layout() {
 }
 
 const isOffscreen = (view) => !!view.host; // filha do Claude Code (createAgentHost)
+
+// Redesenho da aba ativa depois de a janela voltar do minimizado: o mesmo que um
+// redimensionamento faz (muda o tamanho por um instante e devolve), que é o que a traz
+// de volta.
+function repaintActive() {
+  setTimeout(() => {
+    if (!win || win.isDestroyed() || win.isMinimized()) return;
+    layout();
+    const view = activeView();
+    if (!view || isOffscreen(view)) return;
+    const bounds = view.getBounds();
+    view.setBounds({ ...bounds, width: Math.max(1, bounds.width - 1) });
+    setTimeout(() => {
+      if (!win || win.isDestroyed()) return;
+      placeView(state.activeId, view);
+      view.webContents.invalidate();
+    }, 50);
+  }, 100);
+}
 
 // ---------- espelho das filhas do Claude Code ----------
 // A filha offscreen não aparece na janela. Quando o usuário a abre, a barra mostra
@@ -510,11 +571,16 @@ function watchGoogleSignIn(wc, tabId, popup) {
   wc.on('will-redirect', handler);
 }
 
-let browserLoginTab = null; // aba com login em andamento no navegador
+// Login em andamento no navegador: { id da aba, site, phase }. phase: 'browser' (a janela
+// do navegador está aberta) ou 'importing' (fechou; trazendo a sessão). Enquanto isso, a
+// aba mostra um painel de progresso no lugar da página (veja tabbar.js).
+let browserLogin = null;
+
+const loginLog = (line) => log('login', line);
 
 // Os sites costumam disparar mais de um pedido ao Google por clique: só o primeiro conta.
 async function startBrowserLogin(tabId) {
-  if (browserLoginTab === tabId) return;
+  if (browserLogin?.id === tabId) return;
   const wc = views.get(tabId)?.webContents;
   if (!wc || isLocked(tabId)) return;
   let startUrl;
@@ -525,22 +591,26 @@ async function startBrowserLogin(tabId) {
   } catch {
     return;
   }
-  browserLoginTab = tabId;
   const site = new URL(startUrl).host;
-  dialog.showMessageBox(win, {
-    type: 'info',
-    message: `Entre no ${site} pela janela do navegador`,
-    detail: 'O Google não permite login dentro do Multiverse, então o site abriu numa janela do Chrome (ou Edge).\n\n' +
-      `1. Lá, use "Continuar com Google" e escolha a conta.\n2. Quando o ${site} abrir já logado, feche a janela.\n\n` +
-      'O Multiverse traz a sessão para esta aba e a recarrega.',
-  });
+  const login = { id: tabId, site, phase: 'browser' };
+  browserLogin = login;
+  loginLog(`início: ${site} (aba ${tabId.slice(0, 8)})`);
+  layout(); // a aba dá lugar ao painel de progresso
+  broadcast();
   const result = await siteLoginInBrowser({
     startUrl,
     profileDir: path.join(app.getPath('userData'), 'GoogleLogin'),
-    log: (line) => { if (!app.isPackaged) console.log('[login]', line); },
+    log: loginLog,
+    onClosed: () => {
+      if (browserLogin !== login) return;
+      login.phase = 'importing';
+      broadcast();
+    },
   });
-  if (browserLoginTab === tabId) browserLoginTab = null;
-  if (!app.isPackaged) console.log('[login] resultado', result.cookies ? `${result.cookies.length} cookies` : result);
+  if (browserLogin === login) browserLogin = null;
+  loginLog(`resultado: ${result.cookies ? `${result.cookies.length} cookies` : JSON.stringify(result)}`);
+  layout(); // a aba volta (ou é recriada, em importCookies)
+  broadcast();
 
   if (result.cookies) {
     await importCookies(tabId, result.cookies);
@@ -561,9 +631,15 @@ const SKIP_COOKIES = new Set(['cf_clearance', '__cf_bm', '_cfuvid']);
 const SAME_SITE = { Strict: 'strict', Lax: 'lax', None: 'no_restriction' };
 
 async function importCookies(tabId, cookies) {
+  const tab = findTab(tabId);
   const wc = views.get(tabId)?.webContents;
-  if (!wc || !win || isLocked(tabId)) return;
+  if (!tab || !wc || !win || isLocked(tabId)) {
+    loginLog('aba fechada ou bloqueada: sessão não gravada');
+    return;
+  }
   const ses = wc.session; // a sessão da conta (as filhas usam a mesma)
+  const origin = new URL(wc.getURL()).origin;
+  let saved = 0;
   for (const c of cookies) {
     if (SKIP_COOKIES.has(c.name)) continue;
     const host = c.domain.replace(/^\./, '');
@@ -579,15 +655,21 @@ async function importCookies(tabId, cookies) {
         ...(SAME_SITE[c.sameSite] && { sameSite: SAME_SITE[c.sameSite] }),
         ...(!c.session && c.expires > 0 && { expirationDate: c.expires }),
       });
+      saved++;
     } catch (err) {
-      if (!app.isPackaged) console.log('[login] cookie recusado', c.name, err.message);
+      loginLog(`cookie recusado: ${c.name} (${err.message})`);
     }
   }
   await ses.cookies.flushStore();
+  loginLog(`${saved} cookies gravados na conta; abrindo ${origin}`);
+  // A aba é recriada do zero (como ao reabrir o app), em vez de recarregar a página que
+  // já estava aberta: recarregada, ela podia ficar sem desenhar a página logada.
+  destroyView(tabId);
+  if (tab.parentId) tab.url = `${origin}/`; // filha: abre o site; a conta abre a claude.ai
   if (win.isMinimized()) win.restore();
   win.focus();
-  activate(tabId);
-  wc.loadURL(new URL(wc.getURL()).origin + '/');
+  ensureView(tab);
+  state.activeId === tabId ? (layout(), broadcast()) : activate(tabId);
 }
 
 // ---------- ações ----------
@@ -668,6 +750,7 @@ async function wipe(id) {
     await ses.clearCache();
   } catch (err) {
     console.error(`Falha ao apagar os dados da conta ${id}:`, err);
+    log('conta', `falha ao apagar dados da conta ${id.slice(0, 8)} (fica para a próxima abertura): ${err.message}`);
     return; // fica pendente para a próxima abertura
   }
   state.pendingWipes = state.pendingWipes.filter((x) => x !== id);
@@ -816,7 +899,9 @@ async function startMcp() {
       version: app.getVersion(),
       onActivity: markMcpActivity,
     });
+    log('mcp', `servidor ligado na porta ${state.mcp.port}`);
   } catch (err) {
+    log('mcp', `falha ao ligar na porta ${state.mcp.port}: ${err.code ?? err.message}`);
     state.mcp.enabled = false;
     saveState();
     buildMenu();
@@ -834,6 +919,7 @@ async function startMcp() {
 async function stopMcp() {
   const server = mcpServer;
   mcpServer = null;
+  if (server) log('mcp', 'servidor desligado');
   clearTimeout(mcpIdleTimer);
   mcpConnected = false;
   broadcast();
@@ -1298,6 +1384,7 @@ ipcMain.handle('pin:remove', (_e, id, pin) => removePin(id, pin));
 ipcMain.handle('pin:unlock', (_e, id, pin) => unlock(id, pin));
 ipcMain.on('ui:modal', (_e, open) => { modalOpen = !!open; layout(); });
 ipcMain.on('mirror:input', (_e, id, input) => mirrorInput(id, input));
+ipcMain.on('login:cancel', () => cancelBrowserLogin()); // fecha a janela do navegador
 
 // ---------- menu / atalhos ----------
 
@@ -1406,6 +1493,14 @@ function buildMenu() {
         { label: 'Página do projeto', click: () => openExternal(LINKS.site) },
         { label: 'Novidades (versões)', click: () => openExternal(LINKS.releases) },
         { label: 'Relatar um problema', click: () => openExternal(LINKS.issues) },
+        {
+          // O registro não tem dados pessoais (veja log); dá para anexar a um relato.
+          label: 'Mostrar o registro (log)',
+          click: () => {
+            if (!fs.existsSync(logFile())) log('app', 'registro criado');
+            shell.showItemInFolder(logFile());
+          },
+        },
         // No Mac, "Sobre" fica no menu do app, como de costume.
         ...(isMac ? [] : [{ type: 'separator' }, { label: 'Sobre o Multiverse', click: showAbout }]),
       ],
@@ -1439,6 +1534,14 @@ function createWindow() {
   });
   win.loadFile(path.join(__dirname, 'tabbar.html'));
   win.on('resize', layout);
+  // No Windows, a aba ativa pode voltar sem desenhar ao sair do minimizado (fica só o
+  // fundo da janela, até um redimensionamento). Reposiciona e força um redesenho.
+  win.on('restore', repaintActive);
+  win.on('show', repaintActive);
+  // Trocar de monitor com escala diferente (100% / 125%…) também deixa a aba sem
+  // desenhar, e o tamanho dela fica desatualizado (não vem um "resize" comum).
+  win.on('moved', repaintActive);
+  screen.on('display-metrics-changed', repaintActive);
   win.on('blur', blurMirror); // o app perdeu o foco: a página da filha também
   win.on('closed', () => {
     win = null;
@@ -1465,15 +1568,28 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  log('app', `início ${app.getVersion()} (${app.isPackaged ? 'instalado' : 'desenvolvimento'}) · ` +
+    `${process.platform} ${process.arch} ${require('node:os').release()} · Electron ${process.versions.electron} · ` +
+    `Chromium ${process.versions.chrome}`);
   app.dock?.setIcon(ICON);
   createWindow();
+  log('app', `${state.accounts.length} conta(s), ${state.accounts.filter((a) => a.pin).length} com PIN, ` +
+    `${state.accounts.filter((a) => a.mcpAllowed).length} liberada(s) ao Claude Code`);
   buildMenu(); // depois de carregar o estado (o item "Servidor ligado" depende dele)
   app.on('activate', () => {
     if (!win) createWindow();
   });
 });
 
-app.on('will-quit', () => { mcpServer?.close(); cancelBrowserLogin(); });
+app.on('will-quit', () => { log('app', 'fim'); mcpServer?.close(); cancelBrowserLogin(); });
+
+// Quedas de processos do Chromium (página, GPU…): a causa típica de aba sem desenho.
+app.on('child-process-gone', (_e, d) => log('processo', `caiu: ${d.type} ${d.reason} (código ${d.exitCode})`));
+app.on('render-process-gone', (_e, wc, d) => {
+  let host = '';
+  try { host = new URL(wc.getURL()).host; } catch {}
+  log('processo', `página caiu${host ? ` (${host})` : ''}: ${d.reason} (código ${d.exitCode})`);
+});
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();

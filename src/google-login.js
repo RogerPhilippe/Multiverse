@@ -156,7 +156,7 @@ function cancelBrowserLogin() {
  *   { timeout: true }    passou do tempo
  *   { error }            sem navegador ('no-browser') ou falha
  */
-async function siteLoginInBrowser({ startUrl, profileDir, timeoutMs = 15 * 60_000, log = () => {} }) {
+async function siteLoginInBrowser({ startUrl, profileDir, timeoutMs = 15 * 60_000, log = () => {}, onClosed = () => {} }) {
   const exe = findBrowser();
   if (!exe) return { error: 'no-browser' };
   if (current) await current.cancel();
@@ -172,6 +172,7 @@ async function siteLoginInBrowser({ startUrl, profileDir, timeoutMs = 15 * 60_00
 
   // A janela de verdade: nenhum canal ligado.
   markCleanExit(profileDir);
+  log('janela do navegador aberta');
   const outcome = await new Promise((resolve) => {
     const proc = spawn(exe, [...COMMON_FLAGS(profileDir), '--new-window', startUrl], { stdio: 'ignore' });
     let done = false;
@@ -193,6 +194,8 @@ async function siteLoginInBrowser({ startUrl, profileDir, timeoutMs = 15 * 60_00
     proc.once('exit', () => finish({ closed: true }));
   });
   if (!outcome.closed) return outcome;
+  log('janela do navegador fechada');
+  onClosed();
 
   try {
     const cookies = await withHeadlessBrowser(exe, profileDir, (send) => takeSiteCookies(send, domain));

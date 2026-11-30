@@ -104,6 +104,15 @@
     }
     .pin-box button.primary { background: #d97757; color: #fff; }
     .pin-box button:disabled { opacity: .5; cursor: default; }
+    /* Login com Google pelo navegador: progresso no lugar da página. */
+    .login-box { width: 340px; }
+    .login-box p { line-height: 1.45; }
+    .spinner {
+      width: 28px; height: 28px; margin: 0 auto 4px;
+      border: 3px solid #3a3835; border-top-color: #d97757; border-radius: 50%;
+      animation: spin .8s linear infinite;
+    }
+    @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2.4s; } }
     /* Espelho da aba do Claude Code: quadros ao vivo; cliques e teclas vão para a aba. */
     #panel.mirror { align-items: stretch; justify-content: stretch; background: #fff; outline: none; }
     #panel.mirror img { display: block; width: 100%; height: 100%; object-fit: contain; object-position: top left; cursor: default; user-select: none; -webkit-user-drag: none; }

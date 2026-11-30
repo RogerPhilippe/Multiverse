@@ -77,6 +77,7 @@ O app não tem certificado da Apple nem da Microsoft:
 | Zoom | ⌘+ / ⌘− / ⌘0 |
 | DevTools da aba | ⌥⌘I |
 | Manuais, página do projeto, novidades e *Sobre* (versão) | Menu *Ajuda* (no Mac, *Sobre* fica no menu *Multiverse*) |
+| Ver o registro (log) para relatar um problema | Menu *Ajuda → Mostrar o registro (log)* |
 
 - Só a aba ativa carrega ao abrir o app; as outras carregam na primeira vez que são abertas. Enquanto a aba carrega, a bolinha vira um anel girando.
 - **Abas filhas** usam os mesmos cookies da aba pai, então abrem a URL já logadas nessa conta. Servem, por exemplo, para o login do Claude Code: copie o link que ele mostra, crie uma aba filha na conta certa, cole o link, autorize e copie o código. O campo da URL fica aberto até você colar (Enter) ou cancelar (Esc). As filhas não são salvas: somem ao fechar o app.
@@ -93,6 +94,8 @@ O app não tem certificado da Apple nem da Microsoft:
   1. Na aba (conta ou aba filha), clique em *Continuar com Google*. Abre uma janela do navegador na página de login do site.
   2. Nessa janela, use *Continuar com Google* e escolha a conta. Na primeira vez, o Google pede e-mail e senha; depois, é só escolher a conta.
   3. Quando o site abrir já logado, **feche a janela**. O Multiverse traz a sessão do site para a conta e recarrega a aba, já logada.
+
+  Enquanto isso, a aba mostra o andamento no lugar da página, com um botão *Cancelar* que fecha a janela do navegador.
 
   A janela usa um perfil do navegador só do Multiverse, e nada do Multiverse fica ligado a ela enquanto você a usa. Depois que você a fecha, o Multiverse lê os cookies **só daquele site**, grava na conta e os apaga do perfil, onde fica guardado apenas o login do Google. Os serviços do próprio Google (Gmail, Drive, YouTube) não funcionam assim, e continuam bloqueados na aba. Sites que guardam o login fora dos cookies também podem abrir deslogados. Sem Chrome nem Edge instalado, entre com e-mail: a claude.ai envia um código, sem senha.
 
@@ -125,6 +128,7 @@ docs/             página do GitHub Pages
 - Lista de contas: `~/Library/Application Support/Multiverse/accounts.json`. Também guarda o hash do PIN de cada conta (scrypt com salt, nunca o PIN), quais contas estão liberadas para o Claude Code e as opções do servidor MCP (`mcp.enabled`, `mcp.port`).
 - Token do servidor MCP: `~/Library/Application Support/Multiverse/mcp-token` (só leitura do usuário). *Gerar novo token* no menu troca o arquivo.
 - Sessões (cookies etc.): `~/Library/Application Support/Multiverse/Partitions/`
+- Registro (log): `~/Library/Application Support/Multiverse/multiverse.log`, aberto pelo menu *Ajuda → Mostrar o registro (log)*. Guarda só o essencial para diagnosticar falhas: início e fim do app, quedas de processos, erros, o servidor do Claude Code e os passos do login com Google. Não guarda nomes de contas, URLs completas (só o domínio), cookies nem tokens. Passando de 512 KB, o anterior vira `multiverse.log.1`.
 - Perfil do navegador do "Entrar com Google": `~/Library/Application Support/Multiverse/GoogleLogin/`. Guarda o login do Google feito na janela do Chrome/Edge; as sessões dos sites não ficam nele. Apagar a pasta só faz o Google pedir e-mail e senha de novo.
 
 No Windows, a pasta é `%APPDATA%\Multiverse\`; no Linux, `~/.config/Multiverse/`.
