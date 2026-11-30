@@ -2,7 +2,7 @@
 
 > **Cada conta no seu universo.**
 
-App desktop (Electron) para usar várias contas da [claude.ai](https://claude.ai) ao mesmo tempo, uma por aba, com abas filhas na mesma sessão, PIN por conta e acesso do Claude Code às contas liberadas (MCP). Outros serviços foram testados e deixados de fora; veja o [ROADMAP.md](ROADMAP.md).
+App desktop (Electron) para usar várias contas da [claude.ai](https://claude.ai) ao mesmo tempo, uma por aba, com abas filhas na mesma sessão, PIN por conta, "Entrar com Google" pelo navegador real e acesso do Claude Code às contas liberadas (MCP). Outros serviços foram testados e deixados de fora; veja o [ROADMAP.md](ROADMAP.md).
 
 Manual do Claude Code: [manual/claude-code.md](manual/claude-code.md). Página do projeto: [rogerphilippe.github.io/Multiverse](https://rogerphilippe.github.io/Multiverse/).
 
@@ -88,8 +88,13 @@ O app não tem certificado da Apple nem da Microsoft:
 
   Ele lê a aba da conta e trabalha em abas filhas próprias (🤖): abre páginas, clica, digita e tira prints, em segundo plano, mesmo com o Multiverse minimizado. Clicando na aba dele, você vê a página ao vivo e pode clicar e digitar nela. Contas bloqueadas por PIN ficam inacessíveis, e *Bloquear* corta o acesso na hora, inclusive de uma ação que esteja em andamento. Passo a passo com prints: [manual/claude-code.md](manual/claude-code.md). Plano completo: [planos/mcp-claude-code.md](planos/mcp-claude-code.md).
 - Os links externos abertos nas conversas vão para o navegador padrão.
-- Os popups de login (Google/Apple) abrem dentro do app, na sessão da aba que os abriu.
-- **Login com Google não funciona:** o Google bloqueia apps Electron ("Este navegador ou app pode não ser seguro"). Entre com e-mail: a claude.ai envia um código, sem senha.
+- Os popups de login (por exemplo, Apple) abrem dentro do app, na sessão da aba que os abriu.
+- **Entrar com Google (claude.ai e outros sites):** o Google bloqueia o login dentro de apps Electron ("Este navegador ou app pode não ser seguro"). Então o login acontece numa janela do Chrome ou do Edge instalado:
+  1. Na aba (conta ou aba filha), clique em *Continuar com Google*. Abre uma janela do navegador na página de login do site.
+  2. Nessa janela, use *Continuar com Google* e escolha a conta. Na primeira vez, o Google pede e-mail e senha; depois, é só escolher a conta.
+  3. Quando o site abrir já logado, **feche a janela**. O Multiverse traz a sessão do site para a conta e recarrega a aba, já logada.
+
+  A janela usa um perfil do navegador só do Multiverse, e nada do Multiverse fica ligado a ela enquanto você a usa. Depois que você a fecha, o Multiverse lê os cookies **só daquele site**, grava na conta e os apaga do perfil, onde fica guardado apenas o login do Google. Os serviços do próprio Google (Gmail, Drive, YouTube) não funcionam assim, e continuam bloqueados na aba. Sites que guardam o login fora dos cookies também podem abrir deslogados. Sem Chrome nem Edge instalado, entre com e-mail: a claude.ai envia um código, sem senha.
 
 ## Estrutura
 
@@ -97,6 +102,7 @@ O app não tem certificado da Apple nem da Microsoft:
 src/
   main.js      processo principal: janela, abas (WebContentsView), sessões, menu/atalhos
   mcp.js       servidor MCP local para o Claude Code (as regras ficam em main.js)
+  google-login.js  "Entrar com Google" pelo Chrome/Edge: abre a janela e lê a sessão do site ao fechar
   preload.js   ponte segura (contextBridge) entre a barra de abas e o main
   tabbar.html  barra de abas
   tabbar.js    lógica da barra: abas, abas filhas, tela/diálogos de PIN, espelho das abas do Claude Code
@@ -119,6 +125,7 @@ docs/             página do GitHub Pages
 - Lista de contas: `~/Library/Application Support/Multiverse/accounts.json`. Também guarda o hash do PIN de cada conta (scrypt com salt, nunca o PIN), quais contas estão liberadas para o Claude Code e as opções do servidor MCP (`mcp.enabled`, `mcp.port`).
 - Token do servidor MCP: `~/Library/Application Support/Multiverse/mcp-token` (só leitura do usuário). *Gerar novo token* no menu troca o arquivo.
 - Sessões (cookies etc.): `~/Library/Application Support/Multiverse/Partitions/`
+- Perfil do navegador do "Entrar com Google": `~/Library/Application Support/Multiverse/GoogleLogin/`. Guarda o login do Google feito na janela do Chrome/Edge; as sessões dos sites não ficam nele. Apagar a pasta só faz o Google pedir e-mail e senha de novo.
 
 No Windows, a pasta é `%APPDATA%\Multiverse\`; no Linux, `~/.config/Multiverse/`.
 

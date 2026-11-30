@@ -12,6 +12,23 @@ Na versão 1.1.0 o app teve Gemini, ChatGPT, Gmail, Outlook, Google Drive e OneD
 
 Descartado: abrir os serviços num navegador de verdade (Edge/Chrome) fora das abas, porque tira a função principal do app; importar cookies de outro navegador (frágil, sessões presas ao dispositivo).
 
+## "Entrar com Google" em sites de terceiros (1.5.0)
+
+Resolvido sem disfarçar o navegador. O login inteiro do **site** acontece numa janela comum do Chrome/Edge, com perfil próprio do Multiverse. Ao fechar a janela, os cookies do site vão para a conta (`src/google-login.js`). Funciona na claude.ai e em outros sites que oferecem "Entrar com Google".
+
+O caminho até aqui, para não repetir:
+
+1. **Abrir só a parte do Google no navegador e devolver o código à aba:** o Google aceita, e o Multiverse capturou o código. Mas a claude.ai espera o retorno como mensagem de um popup que ela mesma abriu (`window.opener`, `postMessage`). O isolamento entre sites (COOP) corta essa ligação quando o popup troca de origem. Ela também alterna entre dois modos (popup próprio e botão padrão do Google, `gis_transform`). Frágil, descartado.
+2. **Acompanhar a janela pelo protocolo de depuração** (`--remote-debugging-pipe`): o Google recusa digitar a senha ("pode não ser seguro"), e o Cloudflare da claude.ai fica em loop. Isso acontece mesmo com o canal ligado só ao navegador, sem tocar na página.
+3. **Solução:** nada fica ligado à janela enquanto o usuário a usa. Depois que ela fecha, o perfil é aberto por um instante sem janela (`--headless`), só para ler e apagar os cookies do site. O próprio navegador os descriptografa. O domínio do site vem da lista de sufixos públicos (`tldts`, 1.5.1).
+
+Fora do escopo: os serviços do próprio Google (Gmail, Drive, YouTube). A sessão ali é a do Google, presa ao navegador e ao aparelho, e o Google bloqueia o Electron nesses serviços. O login deles segue normal (bloqueado) na aba.
+
+- [ ] Fechar a janela sozinha quando o site estiver logado (hoje o usuário fecha). Precisa detectar o login sem canal ligado à janela.
+- [ ] Um clique só: hoje é "Continuar com Google" na aba e de novo na janela.
+- [ ] Sites que guardam o login fora dos cookies (localStorage/IndexedDB, ex.: Firebase).
+- [ ] Testar com o Edge e no macOS/Linux (testado só com o Chrome no Windows).
+
 Ficaram da 1.1.0: carregamento sob demanda com indicador na aba e remoção de conta em segundo plano. Abas de outros serviços criadas na 1.1.0 são removidas ao abrir, e os dados delas apagados.
 
 ## Identidade
