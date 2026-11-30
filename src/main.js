@@ -3,6 +3,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
 const { startMcpServer, ToolError } = require('./mcp');
+const { siteLoginInBrowser, cancelBrowserLogin } = require('./google-login');
 
 // Em desenvolvimento (npm start) usa uma pasta própria, para nunca disputar
 // os dados (logins) com o app instalado.
@@ -270,6 +271,10 @@ function ensureView(account) {
       }
       return { action: 'deny' };
     }
+    if (isGoogleSignIn(url) && isThirdPartyGoogleSignIn(url)) {
+      startBrowserLogin(account.id); // o Google recusa o Electron: login no navegador real
+      return { action: 'deny' };
+    }
     if (isInternal(url)) {
       // Popups de login herdam a mesma partição (mesma conta).
       return {
@@ -280,6 +285,12 @@ function ensureView(account) {
     openExternal(url);
     return { action: 'deny' };
   });
+
+  if (!isAgent) {
+    // Ida ao login do Google na própria aba, ou num popup de login aberto por ela.
+    watchGoogleSignIn(wc, account.id);
+    wc.on('did-create-window', (popup) => watchGoogleSignIn(popup.webContents, account.id, popup));
+  }
 
   wc.on('page-title-updated', (_e, title) => {
     account.title = title;
@@ -458,6 +469,125 @@ function mirrorInput(id, input) {
       break;
     }
   }
+}
+
+// ---------- login com Google pelo navegador real ----------
+// O Google não deixa fazer login dentro do Electron. Quando a aba (ou um popup dela)
+// tenta ir para o login do Google, o Multiverse abre a página de login do site numa
+// janela do Chrome/Edge (perfil próprio, veja src/google-login.js). Você entra com
+// Google lá; quando o site fica logado, os cookies dele são copiados para a sessão
+// desta conta, a janela fecha e a aba recarrega já logada.
+
+const isGoogleSignIn = (url) => {
+  try { return new URL(url).hostname === 'accounts.google.com'; } catch { return false; }
+};
+
+// Login de um site de terceiro ("Entrar com Google") leva o client_id do site na URL do
+// Google (às vezes dentro de "continue"). Sem ele, é o login do próprio Google (Gmail,
+// Drive, YouTube…): a sessão é a do Google, presa ao navegador, e o Google bloqueia o
+// Electron nos serviços dele (veja o ROADMAP). Esse segue normal na aba.
+function isThirdPartyGoogleSignIn(raw) {
+  try {
+    const url = new URL(raw);
+    if (url.searchParams.has('client_id')) return true;
+    const next = url.searchParams.get('continue');
+    return !!next && new URL(next).searchParams.has('client_id');
+  } catch {
+    return false;
+  }
+}
+
+function watchGoogleSignIn(wc, tabId, popup) {
+  const handler = (e, url) => {
+    const target = e.url ?? url;
+    // Iframes do Google e o login do próprio Google seguem normais.
+    if (e.isMainFrame === false || !isGoogleSignIn(target) || !isThirdPartyGoogleSignIn(target)) return;
+    e.preventDefault();
+    if (popup && !popup.isDestroyed()) popup.close();
+    startBrowserLogin(tabId);
+  };
+  wc.on('will-navigate', handler);
+  wc.on('will-redirect', handler);
+}
+
+let browserLoginTab = null; // aba com login em andamento no navegador
+
+// Os sites costumam disparar mais de um pedido ao Google por clique: só o primeiro conta.
+async function startBrowserLogin(tabId) {
+  if (browserLoginTab === tabId) return;
+  const wc = views.get(tabId)?.webContents;
+  if (!wc || isLocked(tabId)) return;
+  let startUrl;
+  try {
+    const current = new URL(wc.getURL());
+    if (!/^https:$/.test(current.protocol)) return;
+    startUrl = current.href; // a página de login do site, como está na aba
+  } catch {
+    return;
+  }
+  browserLoginTab = tabId;
+  const site = new URL(startUrl).host;
+  dialog.showMessageBox(win, {
+    type: 'info',
+    message: `Entre no ${site} pela janela do navegador`,
+    detail: 'O Google não permite login dentro do Multiverse, então o site abriu numa janela do Chrome (ou Edge).\n\n' +
+      `1. Lá, use "Continuar com Google" e escolha a conta.\n2. Quando o ${site} abrir já logado, feche a janela.\n\n` +
+      'O Multiverse traz a sessão para esta aba e a recarrega.',
+  });
+  const result = await siteLoginInBrowser({
+    startUrl,
+    profileDir: path.join(app.getPath('userData'), 'GoogleLogin'),
+    log: (line) => { if (!app.isPackaged) console.log('[login]', line); },
+  });
+  if (browserLoginTab === tabId) browserLoginTab = null;
+  if (!app.isPackaged) console.log('[login] resultado', result.cookies ? `${result.cookies.length} cookies` : result);
+
+  if (result.cookies) {
+    await importCookies(tabId, result.cookies);
+  } else if (result.error === 'no-browser') {
+    dialog.showMessageBox(win, {
+      type: 'info',
+      message: 'Login com Google precisa do Chrome ou do Edge.',
+      detail: 'O Google não permite fazer login dentro do Multiverse. Instale o Google Chrome ou o Microsoft Edge, ou entre com e-mail, se o site permitir.',
+    });
+  } else if (result.error) {
+    dialog.showMessageBox(win, { type: 'error', message: 'O login pelo navegador falhou.', detail: result.error });
+  }
+}
+
+// Cookies presos ao navegador que os criou (verificação do Cloudflare): ficam de fora,
+// o site refaz a verificação na aba.
+const SKIP_COOKIES = new Set(['cf_clearance', '__cf_bm', '_cfuvid']);
+const SAME_SITE = { Strict: 'strict', Lax: 'lax', None: 'no_restriction' };
+
+async function importCookies(tabId, cookies) {
+  const wc = views.get(tabId)?.webContents;
+  if (!wc || !win || isLocked(tabId)) return;
+  const ses = wc.session; // a sessão da conta (as filhas usam a mesma)
+  for (const c of cookies) {
+    if (SKIP_COOKIES.has(c.name)) continue;
+    const host = c.domain.replace(/^\./, '');
+    try {
+      await ses.cookies.set({
+        url: `https://${host}${c.path || '/'}`,
+        name: c.name,
+        value: c.value,
+        ...(c.domain.startsWith('.') && { domain: c.domain }), // sem ponto: só aquele endereço
+        path: c.path,
+        secure: c.secure,
+        httpOnly: c.httpOnly,
+        ...(SAME_SITE[c.sameSite] && { sameSite: SAME_SITE[c.sameSite] }),
+        ...(!c.session && c.expires > 0 && { expirationDate: c.expires }),
+      });
+    } catch (err) {
+      if (!app.isPackaged) console.log('[login] cookie recusado', c.name, err.message);
+    }
+  }
+  await ses.cookies.flushStore();
+  if (win.isMinimized()) win.restore();
+  win.focus();
+  activate(tabId);
+  wc.loadURL(new URL(wc.getURL()).origin + '/');
 }
 
 // ---------- ações ----------
@@ -1343,7 +1473,7 @@ app.whenReady().then(() => {
   });
 });
 
-app.on('will-quit', () => { mcpServer?.close(); });
+app.on('will-quit', () => { mcpServer?.close(); cancelBrowserLogin(); });
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
