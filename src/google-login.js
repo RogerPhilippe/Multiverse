@@ -15,6 +15,7 @@
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
+const { getDomain } = require('tldts');
 
 function findBrowser() {
   const env = process.env;
@@ -47,10 +48,11 @@ function findBrowser() {
   return null;
 }
 
-// Domínio "da conta" do site: os dois últimos rótulos (claude.ai, exemplo.com).
-// Simplificação: não cobre sufixos como .com.br/.co.uk (cairia em "com.br").
+// Domínio "da conta" do site, pela lista oficial de sufixos públicos (a mesma dos
+// navegadores): www.loja.com.br -> loja.com.br, app.exemplo.com -> exemplo.com.
+// Sem domínio registrável (localhost, IP): o próprio endereço.
 function siteDomain(host) {
-  return host.split('.').slice(-2).join('.');
+  return getDomain(host) ?? host;
 }
 
 const belongsTo = (cookieDomain, domain) => {
