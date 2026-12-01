@@ -91,13 +91,15 @@ O app não tem certificado da Apple nem da Microsoft:
 - Os links externos abertos nas conversas vão para o navegador padrão.
 - Os popups de login (por exemplo, Apple) abrem dentro do app, na sessão da aba que os abriu.
 - **Entrar com Google (claude.ai e outros sites):** o Google bloqueia o login dentro de apps Electron ("Este navegador ou app pode não ser seguro"). Então o login acontece numa janela do Chrome ou do Edge instalado:
-  1. Na aba (conta ou aba filha), clique em *Continuar com Google*. Abre uma janela do navegador na página de login do site.
+  1. Na aba (conta, aba filha ou aba do Claude Code), clique em *Continuar com Google*. Abre uma janela do navegador na página de login do site.
   2. Nessa janela, use *Continuar com Google* e escolha a conta. Na primeira vez, o Google pede e-mail e senha; depois, é só escolher a conta.
-  3. Quando o site abrir já logado, **feche a janela**. O Multiverse traz a sessão do site para a conta e recarrega a aba, já logada.
+  3. Quando o site abrir já logado, **feche a janela** (no Mac, fechar a última aba basta: o Multiverse encerra o navegador). O Multiverse traz a sessão do site para a conta e reabre a aba na página onde o login começou, já logada.
 
-  Enquanto isso, a aba mostra o andamento no lugar da página, com um botão *Cancelar* que fecha a janela do navegador.
+  Enquanto isso, a aba mostra o andamento no lugar da página, com um botão *Cancelar* que fecha a janela do navegador, e depois "Trazendo a sessão para a aba…" até a aba voltar.
 
-  A janela usa um perfil do navegador só do Multiverse, e nada do Multiverse fica ligado a ela enquanto você a usa. Depois que você a fecha, o Multiverse lê os cookies **só daquele site**, grava na conta e os apaga do perfil, onde fica guardado apenas o login do Google. Os serviços do próprio Google (Gmail, Drive, YouTube) não funcionam assim, e continuam bloqueados na aba. Sites que guardam o login fora dos cookies também podem abrir deslogados. Sem Chrome nem Edge instalado, entre com e-mail: a claude.ai envia um código, sem senha.
+  A janela usa um perfil do navegador só do Multiverse, e nada do Multiverse fica ligado a ela enquanto você a usa. Depois que você a fecha, o Multiverse lê **só daquele site** os cookies e o armazenamento (localStorage e IndexedDB, onde sites com Firebase guardam o login, como o ElevenLabs), grava na conta e os apaga do perfil, onde fica guardado apenas o login do Google. O login do Firebase em popup ou por redirecionamento (página `/__/auth/handler`) também vai para o navegador, sem abrir abas a mais.
+
+  Serviços do próprio Google: o Firebase (`firebase.google.com`, `console.firebase.google.com`) e o Google Cloud (`console.cloud.google.com`) entram pelo mesmo caminho, mas os cookies do Google são copiados sem apagar do perfil, que continua logado no Google. Gmail, Drive e YouTube continuam bloqueados na aba. Sem Chrome nem Edge instalado, entre com e-mail: a claude.ai envia um código, sem senha.
 
 ## Estrutura
 
