@@ -658,15 +658,25 @@ async function startBrowserLogin(tabId, { keepSite = false, fallbackUrl } = {}) 
       broadcast();
     },
   });
-  if (browserLogin === login) browserLogin = null;
   loginLog(`resultado: ${result.cookies
     ? `${result.cookies.length} cookies; armazenamento: ${describeStorage(result.storage)}`
     : JSON.stringify(result)}`);
-  layout(); // a aba volta (ou é recriada, em importCookies)
-  broadcast();
+  // Com sessão para trazer, o painel "Trazendo a sessão…" fica até a aba ser recriada
+  // (importCookies o tira); sem sessão, sai já e a aba volta como estava.
+  const endLogin = () => {
+    if (browserLogin !== login) return;
+    browserLogin = null;
+    layout();
+    broadcast();
+  };
+  if (!result.cookies) endLogin();
 
   if (result.cookies) {
-    await importCookies(tabId, result.cookies, result.storage, result.origin, startUrl);
+    try {
+      await importCookies(tabId, result.cookies, result.storage, result.origin, startUrl);
+    } finally {
+      endLogin(); // aba fechada no meio, ou falha: o painel não fica preso
+    }
   } else if (result.error === 'no-browser') {
     dialog.showMessageBox(win, {
       type: 'info',
@@ -691,8 +701,17 @@ const IMPORT_STORAGE = `async (data) => {
   for (const [k, v] of ls) localStorage.setItem(k, v);
   const out = [ls.length + ' chave(s) de localStorage'];
   for (const d of data.indexedDB || []) {
-    // Recria o banco do zero, com a versão e as tabelas do navegador.
-    await new Promise((res) => { const r = indexedDB.deleteDatabase(d.name); r.onsuccess = r.onerror = res; setTimeout(res, 3000); });
+    // Recria o banco do zero, com a versão e as tabelas do navegador. "bloqueado" no
+    // resumo = outra página da conta ainda tinha o banco aberto.
+    const t0 = performance.now();
+    let blocked = false;
+    await new Promise((res) => {
+      const r = indexedDB.deleteDatabase(d.name);
+      r.onsuccess = r.onerror = res;
+      r.onblocked = () => { blocked = true; };
+      setTimeout(res, 3000);
+    });
+    const tDel = Math.round(performance.now() - t0);
     const open = (version) => new Promise((res, rej) => {
       const r = version ? indexedDB.open(d.name, version) : indexedDB.open(d.name);
       r.onupgradeneeded = () => {
@@ -719,43 +738,62 @@ const IMPORT_STORAGE = `async (data) => {
       n += s.values.length;
     }
     db.close();
-    out.push(d.name + ' (' + n + ' registro(s))');
+    out.push(d.name + ' (' + n + ' registro(s); apagar ' + tDel + ' ms' + (blocked ? ', bloqueado' : '') +
+      '; total ' + Math.round(performance.now() - t0) + ' ms)');
   }
   return out.join(', ');
 }`;
 
 // Grava o armazenamento do site na sessão da conta: janela oculta na origem do site, com
 // a página trocada por uma vazia na hora do pedido (o código do site não roda).
-async function importSiteStorage(partition, origin, data) {
+// Passa de timeoutMs: desiste (a aba reabre assim mesmo, só com os cookies).
+const STORAGE_IMPORT_TIMEOUT = 10_000;
+
+async function importSiteStorage(partition, origin, data, timeoutMs = STORAGE_IMPORT_TIMEOUT) {
   const hidden = new BrowserWindow({
     show: false,
     webPreferences: { partition, sandbox: true, contextIsolation: true, backgroundThrottling: false },
   });
-  const dbg = hidden.webContents.debugger;
+  let timer;
+  const timeout = new Promise((_res, rej) => {
+    timer = setTimeout(() => rej(new Error(`passou de ${timeoutMs / 1000} s`)), timeoutMs);
+  });
   try {
-    // Sem página carregada, os comandos do protocolo ficam sem resposta: começa em branco.
-    await hidden.loadURL('about:blank');
-    dbg.attach('1.3');
-    dbg.on('message', (_e, method, params) => {
-      if (method !== 'Fetch.requestPaused') return;
-      dbg.sendCommand('Fetch.fulfillRequest', {
-        requestId: params.requestId,
-        responseCode: 200,
-        responseHeaders: [{ name: 'Content-Type', value: 'text/html; charset=utf-8' }],
-        body: BLANK_PAGE,
-      }).catch(() => {});
-    });
-    await dbg.sendCommand('Network.enable');
-    await dbg.sendCommand('Network.setBypassServiceWorker', { bypass: true });
-    await dbg.sendCommand('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
-    await hidden.loadURL(`${origin}/`);
-    const here = await hidden.webContents.executeJavaScript('location.origin');
-    if (here !== origin) throw new Error(`a página vazia abriu em ${here}`);
-    return await hidden.webContents.executeJavaScript(`(${IMPORT_STORAGE})(${JSON.stringify(data)})`);
+    return await Promise.race([writeSiteStorage(hidden, origin, data), timeout]);
   } finally {
-    try { dbg.detach(); } catch {}
+    clearTimeout(timer);
+    try { hidden.webContents.debugger.detach(); } catch {}
     hidden.destroy();
   }
+}
+
+async function writeSiteStorage(hidden, origin, data) {
+  const t0 = Date.now();
+  const step = (what) => loginLog(`gravação: ${what} (${Date.now() - t0} ms)`);
+  const dbg = hidden.webContents.debugger;
+  // Sem página carregada, os comandos do protocolo ficam sem resposta: começa em branco.
+  await hidden.loadURL('about:blank');
+  dbg.attach('1.3');
+  dbg.on('message', (_e, method, params) => {
+    if (method !== 'Fetch.requestPaused') return;
+    dbg.sendCommand('Fetch.fulfillRequest', {
+      requestId: params.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'Content-Type', value: 'text/html; charset=utf-8' }],
+      body: BLANK_PAGE,
+    }).catch(() => {});
+  });
+  await dbg.sendCommand('Network.enable');
+  await dbg.sendCommand('Network.setBypassServiceWorker', { bypass: true });
+  await dbg.sendCommand('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+  step('janela oculta pronta');
+  await hidden.loadURL(`${origin}/`);
+  const here = await hidden.webContents.executeJavaScript('location.origin');
+  if (here !== origin) throw new Error(`a página vazia abriu em ${here}`);
+  step(`página vazia em ${origin}`);
+  const summary = await hidden.webContents.executeJavaScript(`(${IMPORT_STORAGE})(${JSON.stringify(data)})`);
+  step('dados gravados');
+  return summary;
 }
 
 // reopenUrl: a página onde o login começou (a de login do site, que já logado leva ao
@@ -796,8 +834,16 @@ async function importCookies(tabId, cookies, storage, storageOrigin, reopenUrl) 
   // já estava aberta: recarregada, ela podia ficar sem desenhar a página logada.
   destroyView(tabId);
   // Sessão guardada no armazenamento do site (Firebase: IndexedDB). Gravada com a aba já
-  // fechada, para a página do site não segurar o banco aberto.
+  // fechada, para a página do site não segurar o banco aberto: o fechamento é assíncrono,
+  // então espera a página sair de fato (até 3 s).
   if (storage && storageOrigin) {
+    const t0 = Date.now();
+    await new Promise((res) => {
+      if (wc.isDestroyed()) return res();
+      wc.once('destroyed', res);
+      setTimeout(res, 3000);
+    });
+    loginLog(`página antiga ${wc.isDestroyed() ? 'fechada' : 'ainda aberta'} (${Date.now() - t0} ms)`);
     try {
       const n = await importSiteStorage(partitionFor(tab.parentId ?? tab.id), storageOrigin, storage);
       loginLog(`armazenamento gravado na conta (${storageOrigin}): ${n}`);
@@ -810,6 +856,7 @@ async function importCookies(tabId, cookies, storage, storageOrigin, reopenUrl) 
   loginLog(`reabrindo a aba em ${new URL(tab.url ?? START_URL).origin}${new URL(tab.url ?? START_URL).pathname}`);
   if (win.isMinimized()) win.restore();
   win.focus();
+  if (browserLogin?.id === tabId) browserLogin = null; // o painel sai: a aba recriada aparece
   ensureView(tab);
   state.activeId === tabId ? (layout(), broadcast()) : activate(tabId);
 }
