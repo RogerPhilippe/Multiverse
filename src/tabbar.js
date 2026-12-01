@@ -196,6 +196,8 @@ function buildMirror(id) {
   const badge = document.createElement('div');
   badge.className = 'badge';
   badge.textContent = '🤖 Aba do Claude Code · você também pode clicar e digitar aqui';
+  // Aviso por 5 s ao abrir a aba; depois some, para não cobrir o canto da página.
+  setTimeout(() => badge.classList.add('gone'), 5000);
   // Recebe o texto já composto pelo sistema (acentos, teclas mortas, IME, colar).
   const input = document.createElement('textarea');
   input.className = 'mirror-input';

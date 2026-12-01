@@ -3,7 +3,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
 const { startMcpServer, ToolError } = require('./mcp');
-const { siteLoginInBrowser, cancelBrowserLogin } = require('./google-login');
+const { siteLoginInBrowser, cancelBrowserLogin, describeStorage, BLANK_PAGE } = require('./google-login');
 
 // Em desenvolvimento (npm start) usa uma pasta própria, para nunca disputar
 // os dados (logins) com o app instalado.
@@ -303,6 +303,15 @@ function ensureView(account) {
   }
 
   wc.setWindowOpenHandler(({ url }) => {
+    // "Entrar com Google" de um site: o Google recusa o Electron, então o login vai para o
+    // navegador real. Vale também na filha do Claude Code (antes, o popup virava outra filha
+    // com a página do Google, que recusava o login).
+    if ((isGoogleSignIn(url) && isThirdPartyGoogleSignIn(url)) || isFirebaseGoogleHandler(url)) {
+      loginLog(`popup do Google pedido (aba ${account.id.slice(0, 8)}${isAgent ? ', filha do Claude Code' : ''}` +
+        `${isFirebaseGoogleHandler(url) ? ', Firebase' : ''})`);
+      startBrowserLogin(account.id);
+      return { action: 'deny' };
+    }
     // Na filha do Claude Code, um popup/nova janela vira outra filha dele (dentro do limite),
     // para continuar ao alcance do Claude Code e nunca abrir o navegador do usuário.
     if (isAgent) {
@@ -311,10 +320,6 @@ function ensureView(account) {
       if (target && !isLocked(account.parentId) && agentChildCount(account.parentId) < MAX_AGENT_CHILDREN) {
         spawnAgentChild(account.parentId, target);
       }
-      return { action: 'deny' };
-    }
-    if (isGoogleSignIn(url) && isThirdPartyGoogleSignIn(url)) {
-      startBrowserLogin(account.id); // o Google recusa o Electron: login no navegador real
       return { action: 'deny' };
     }
     if (isInternal(url)) {
@@ -328,11 +333,10 @@ function ensureView(account) {
     return { action: 'deny' };
   });
 
-  if (!isAgent) {
-    // Ida ao login do Google na própria aba, ou num popup de login aberto por ela.
-    watchGoogleSignIn(wc, account.id);
-    wc.on('did-create-window', (popup) => watchGoogleSignIn(popup.webContents, account.id, popup));
-  }
+  // Ida ao login do Google na própria aba (também na filha do Claude Code), ou num popup de
+  // login aberto por ela (só as abas do usuário abrem popups).
+  watchGoogleSignIn(wc, account.id);
+  if (!isAgent) wc.on('did-create-window', (popup) => watchGoogleSignIn(popup.webContents, account.id, popup));
 
   wc.on('page-title-updated', (_e, title) => {
     account.title = title;
@@ -543,6 +547,18 @@ const isGoogleSignIn = (url) => {
   try { return new URL(url).hostname === 'accounts.google.com'; } catch { return false; }
 };
 
+// Popup de login do Firebase ("signInWithPopup", ex.: ElevenLabs): abre primeiro uma
+// página do próprio site (/__/auth/handler), que só depois redireciona ao Google. Ela
+// precisa do window.opener; como página solta (aba nova), o login não volta.
+const isFirebaseGoogleHandler = (url) => {
+  try {
+    const u = new URL(url);
+    return u.pathname === '/__/auth/handler' && u.searchParams.get('providerId') === 'google.com';
+  } catch {
+    return false;
+  }
+};
+
 // Login de um site de terceiro ("Entrar com Google") leva o client_id do site na URL do
 // Google (às vezes dentro de "continue"). Sem ele, é o login do próprio Google (Gmail,
 // Drive, YouTube…): a sessão é a do Google, presa ao navegador, e o Google bloqueia o
@@ -608,12 +624,14 @@ async function startBrowserLogin(tabId) {
     },
   });
   if (browserLogin === login) browserLogin = null;
-  loginLog(`resultado: ${result.cookies ? `${result.cookies.length} cookies` : JSON.stringify(result)}`);
+  loginLog(`resultado: ${result.cookies
+    ? `${result.cookies.length} cookies; armazenamento: ${describeStorage(result.storage)}`
+    : JSON.stringify(result)}`);
   layout(); // a aba volta (ou é recriada, em importCookies)
   broadcast();
 
   if (result.cookies) {
-    await importCookies(tabId, result.cookies);
+    await importCookies(tabId, result.cookies, result.storage, result.origin, startUrl);
   } else if (result.error === 'no-browser') {
     dialog.showMessageBox(win, {
       type: 'info',
@@ -630,7 +648,84 @@ async function startBrowserLogin(tabId) {
 const SKIP_COOKIES = new Set(['cf_clearance', '__cf_bm', '_cfuvid']);
 const SAME_SITE = { Strict: 'strict', Lax: 'lax', None: 'no_restriction' };
 
-async function importCookies(tabId, cookies) {
+// Roda na página vazia da origem do site, na sessão da conta: grava o localStorage e o
+// IndexedDB lidos do navegador. Devolve um resumo do que gravou.
+const IMPORT_STORAGE = `async (data) => {
+  const done = (tx) => new Promise((res, rej) => { tx.oncomplete = res; tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error); });
+  const ls = Object.entries(data.localStorage || {});
+  for (const [k, v] of ls) localStorage.setItem(k, v);
+  const out = [ls.length + ' chave(s) de localStorage'];
+  for (const d of data.indexedDB || []) {
+    // Recria o banco do zero, com a versão e as tabelas do navegador.
+    await new Promise((res) => { const r = indexedDB.deleteDatabase(d.name); r.onsuccess = r.onerror = res; setTimeout(res, 3000); });
+    const open = (version) => new Promise((res, rej) => {
+      const r = version ? indexedDB.open(d.name, version) : indexedDB.open(d.name);
+      r.onupgradeneeded = () => {
+        const db = r.result;
+        for (const s of d.stores) {
+          if (db.objectStoreNames.contains(s.name)) continue;
+          const st = db.createObjectStore(s.name, s.keyPath === null ? { autoIncrement: s.autoIncrement } : { keyPath: s.keyPath, autoIncrement: s.autoIncrement });
+          for (const ix of s.indexes) st.createIndex(ix.name, ix.keyPath, { unique: ix.unique, multiEntry: ix.multiEntry });
+        }
+      };
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+      r.onblocked = () => rej(new Error('banco ' + d.name + ' aberto em outra aba'));
+    });
+    const db = await open(d.version).catch(() => open());
+    let n = 0;
+    for (const s of d.stores) {
+      if (!db.objectStoreNames.contains(s.name)) continue;
+      const tx = db.transaction(s.name, 'readwrite');
+      const st = tx.objectStore(s.name);
+      st.clear();
+      s.values.forEach((v, i) => (s.keyPath === null ? st.put(v, s.keys[i]) : st.put(v)));
+      await done(tx);
+      n += s.values.length;
+    }
+    db.close();
+    out.push(d.name + ' (' + n + ' registro(s))');
+  }
+  return out.join(', ');
+}`;
+
+// Grava o armazenamento do site na sessão da conta: janela oculta na origem do site, com
+// a página trocada por uma vazia na hora do pedido (o código do site não roda).
+async function importSiteStorage(partition, origin, data) {
+  const hidden = new BrowserWindow({
+    show: false,
+    webPreferences: { partition, sandbox: true, contextIsolation: true, backgroundThrottling: false },
+  });
+  const dbg = hidden.webContents.debugger;
+  try {
+    // Sem página carregada, os comandos do protocolo ficam sem resposta: começa em branco.
+    await hidden.loadURL('about:blank');
+    dbg.attach('1.3');
+    dbg.on('message', (_e, method, params) => {
+      if (method !== 'Fetch.requestPaused') return;
+      dbg.sendCommand('Fetch.fulfillRequest', {
+        requestId: params.requestId,
+        responseCode: 200,
+        responseHeaders: [{ name: 'Content-Type', value: 'text/html; charset=utf-8' }],
+        body: BLANK_PAGE,
+      }).catch(() => {});
+    });
+    await dbg.sendCommand('Network.enable');
+    await dbg.sendCommand('Network.setBypassServiceWorker', { bypass: true });
+    await dbg.sendCommand('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+    await hidden.loadURL(`${origin}/`);
+    const here = await hidden.webContents.executeJavaScript('location.origin');
+    if (here !== origin) throw new Error(`a página vazia abriu em ${here}`);
+    return await hidden.webContents.executeJavaScript(`(${IMPORT_STORAGE})(${JSON.stringify(data)})`);
+  } finally {
+    try { dbg.detach(); } catch {}
+    hidden.destroy();
+  }
+}
+
+// reopenUrl: a página onde o login começou (a de login do site, que já logado leva ao
+// painel). A raiz do site costuma ser a página de divulgação, com o botão "Entrar".
+async function importCookies(tabId, cookies, storage, storageOrigin, reopenUrl) {
   const tab = findTab(tabId);
   const wc = views.get(tabId)?.webContents;
   if (!tab || !wc || !win || isLocked(tabId)) {
@@ -665,7 +760,19 @@ async function importCookies(tabId, cookies) {
   // A aba é recriada do zero (como ao reabrir o app), em vez de recarregar a página que
   // já estava aberta: recarregada, ela podia ficar sem desenhar a página logada.
   destroyView(tabId);
-  if (tab.parentId) tab.url = `${origin}/`; // filha: abre o site; a conta abre a claude.ai
+  // Sessão guardada no armazenamento do site (Firebase: IndexedDB). Gravada com a aba já
+  // fechada, para a página do site não segurar o banco aberto.
+  if (storage && storageOrigin) {
+    try {
+      const n = await importSiteStorage(partitionFor(tab.parentId ?? tab.id), storageOrigin, storage);
+      loginLog(`armazenamento gravado na conta (${storageOrigin}): ${n}`);
+    } catch (err) {
+      loginLog(`armazenamento não gravado (${storageOrigin}): ${err.message}`);
+    }
+  }
+  // Filha: volta à página onde o login começou; a conta abre a claude.ai.
+  if (tab.parentId) tab.url = reopenUrl ?? `${origin}/`;
+  loginLog(`reabrindo a aba em ${new URL(tab.url ?? START_URL).origin}${new URL(tab.url ?? START_URL).pathname}`);
   if (win.isMinimized()) win.restore();
   win.focus();
   ensureView(tab);
