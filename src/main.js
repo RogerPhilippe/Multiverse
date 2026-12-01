@@ -625,6 +625,30 @@ let browserLogin = null;
 
 const loginLog = (line) => log('login', line);
 
+// Último login trazido para uma aba: { id, site, at, warned }. Veja a trava em startBrowserLogin.
+let lastBrowserLogin = null;
+const LOGIN_REPEAT_MS = 20_000;
+
+const isAuthHandlerUrl = (url) => {
+  try { return new URL(url).pathname === '/__/auth/handler'; } catch { return false; }
+};
+
+// Página intermediária do Firebase (/__/auth/handler) -> a página do site que a abriu
+// (parâmetro redirectUrl, se for https), ou a raiz do site. Outro endereço volta igual.
+function siteUrlFromAuthHandler(url) {
+  if (!isAuthHandlerUrl(url)) return url;
+  const u = new URL(url);
+  try {
+    const back = new URL(u.searchParams.get('redirectUrl') ?? '');
+    if (back.protocol === 'https:' && !isAuthHandlerUrl(back.href)) {
+      loginLog(`página intermediária do Firebase: começando por ${back.origin}${back.pathname}`);
+      return back.href;
+    }
+  } catch {}
+  loginLog(`página intermediária do Firebase sem redirectUrl: começando por ${u.origin}/`);
+  return `${u.origin}/`;
+}
+
 // Os sites costumam disparar mais de um pedido ao Google por clique: só o primeiro conta.
 // keepSite e fallbackUrl: veja googleServiceReturn (experimento com serviços do Google).
 async function startBrowserLogin(tabId, { keepSite = false, fallbackUrl } = {}) {
@@ -641,7 +665,26 @@ async function startBrowserLogin(tabId, { keepSite = false, fallbackUrl } = {}) 
     if (!fallbackUrl) return;
     startUrl = fallbackUrl;
   }
+  // Login do Firebase por redirecionamento (ex.: painel.applojista.com.br): a aba já está
+  // na página intermediária, que sozinha não completa o login. O navegador começa pela
+  // página do site de onde ela veio.
+  startUrl = siteUrlFromAuthHandler(startUrl);
   const site = new URL(startUrl).host;
+  // Trava contra repetição: o mesmo site pedindo login de novo logo depois de um login
+  // trazido é a página em loop, não um novo pedido do usuário.
+  const recent = lastBrowserLogin;
+  if (recent?.id === tabId && recent.site === site && Date.now() - recent.at < LOGIN_REPEAT_MS) {
+    loginLog(`novo pedido de login de ${site} logo depois do anterior: ignorado (evita repetição)`);
+    if (!recent.warned) {
+      recent.warned = true;
+      dialog.showMessageBox(win, {
+        type: 'info',
+        message: `O ${site} pediu login de novo logo depois do login.`,
+        detail: 'Para não abrir o navegador em repetição, o Multiverse ignorou o pedido. Se a página não ficou logada, tente "Entrar com Google" de novo daqui a alguns segundos.',
+      });
+    }
+    return;
+  }
   const login = { id: tabId, site, phase: 'browser' };
   browserLogin = login;
   loginLog(`início: ${site} (aba ${tabId.slice(0, 8)})`);
@@ -672,8 +715,11 @@ async function startBrowserLogin(tabId, { keepSite = false, fallbackUrl } = {}) 
   if (!result.cookies) endLogin();
 
   if (result.cookies) {
+    // Antes de reabrir a aba: um pedido de login que ela faça ao recarregar já cai na trava.
+    lastBrowserLogin = { id: tabId, site, at: Date.now(), warned: false };
     try {
       await importCookies(tabId, result.cookies, result.storage, result.origin, startUrl);
+      lastBrowserLogin.at = Date.now();
     } finally {
       endLogin(); // aba fechada no meio, ou falha: o painel não fica preso
     }
