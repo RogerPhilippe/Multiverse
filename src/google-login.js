@@ -313,23 +313,30 @@ function cancelBrowserLogin() {
  *   { timeout: true }    passou do tempo
  *   { error }            sem navegador ('no-browser') ou falha
  */
-async function siteLoginInBrowser({ startUrl, profileDir, timeoutMs = 15 * 60_000, log = () => {}, onClosed = () => {} }) {
+// keepSite (EXPERIMENTO, serviços do próprio Google como o Firebase): o site é o Google, e
+// os cookies dele são o login do Google do perfil. Copia sem apagar, para o perfil
+// continuar logado no Google (é dele que o "Entrar com Google" dos outros sites depende).
+async function siteLoginInBrowser({ startUrl, profileDir, timeoutMs = 15 * 60_000, log = () => {}, onClosed = () => {}, keepSite = false }) {
   const exe = findBrowser();
   if (!exe) return { error: 'no-browser' };
   if (current) await current.cancel();
   const domain = siteDomain(new URL(startUrl).hostname);
   const origin = new URL(startUrl).origin;
 
-  try {
-    // Começa sem sessão do site no perfil (cada conta do Multiverse é uma pessoa diferente).
-    const old = await withHeadlessBrowser(exe, profileDir, async (send, on) => {
-      const cookies = await takeSiteCookies(send, domain);
-      const storage = await takeSiteStorage(send, on, origin, { log });
-      return { cookies, storage };
-    });
-    log(`perfil limpo (${old.cookies.length} cookies do site apagados; armazenamento: ${describeStorage(old.storage)})`);
-  } catch (err) {
-    return { error: `não foi possível preparar o navegador: ${err.message}` };
+  if (keepSite) {
+    log(`serviço do Google (${domain}): o perfil não é limpo e fica logado`);
+  } else {
+    try {
+      // Começa sem sessão do site no perfil (cada conta do Multiverse é uma pessoa diferente).
+      const old = await withHeadlessBrowser(exe, profileDir, async (send, on) => {
+        const cookies = await takeSiteCookies(send, domain);
+        const storage = await takeSiteStorage(send, on, origin, { log });
+        return { cookies, storage };
+      });
+      log(`perfil limpo (${old.cookies.length} cookies do site apagados; armazenamento: ${describeStorage(old.storage)})`);
+    } catch (err) {
+      return { error: `não foi possível preparar o navegador: ${err.message}` };
+    }
   }
 
   // A janela de verdade: nenhum canal ligado.
@@ -369,8 +376,8 @@ async function siteLoginInBrowser({ startUrl, profileDir, timeoutMs = 15 * 60_00
 
   try {
     const { cookies, storage } = await withHeadlessBrowser(exe, profileDir, async (send, on) => {
-      const cookies = await takeSiteCookies(send, domain);
-      const storage = await takeSiteStorage(send, on, origin, { log });
+      const cookies = await takeSiteCookies(send, domain, { keep: keepSite });
+      const storage = await takeSiteStorage(send, on, origin, { log, keep: keepSite });
       return { cookies, storage };
     });
     log(`janela fechada: ${cookies.length} cookies do site; armazenamento de ${origin}: ${describeStorage(storage)}`);

@@ -574,14 +574,45 @@ function isThirdPartyGoogleSignIn(raw) {
   }
 }
 
+// EXPERIMENTO: login de um serviço do próprio Google (ex.: firebase.google.com), sem
+// client_id, voltando para um endereço do Google. Devolve esse endereço de volta, ou null.
+// Gmail, Drive e YouTube ficam de fora por enquanto (veja o ROADMAP).
+const GOOGLE_SERVICE_HOSTS = /^(firebase|console\.firebase|console\.cloud)\.google\.com$/;
+function googleServiceReturn(raw) {
+  try {
+    const url = new URL(raw);
+    if (url.hostname !== 'accounts.google.com' || isThirdPartyGoogleSignIn(raw)) return null;
+    const next = new URL(url.searchParams.get('continue') ?? '');
+    return next.protocol === 'https:' && GOOGLE_SERVICE_HOSTS.test(next.hostname) ? next.href : null;
+  } catch {
+    return null;
+  }
+}
+
 function watchGoogleSignIn(wc, tabId, popup) {
   const handler = (e, url) => {
     const target = e.url ?? url;
-    // Iframes do Google e o login do próprio Google seguem normais.
-    if (e.isMainFrame === false || !isGoogleSignIn(target) || !isThirdPartyGoogleSignIn(target)) return;
+    if (e.isMainFrame === false || !isGoogleSignIn(target)) return;
+    const service = googleServiceReturn(target);
+    // Iframes do Google e o login do próprio Google (fora a experiência) seguem normais.
+    if (!service && !isThirdPartyGoogleSignIn(target)) return;
+    // Serviço do Google já logado: o console passa antes por accounts.google.com só para
+    // conferir a sessão (ServiceLogin?passive=..., sem tela) e volta sozinho. Só a tela de
+    // login de verdade (escolher a conta, digitar a senha, recusa) vai para o navegador.
+    if (service) {
+      const p = new URL(target).pathname;
+      const interactive = /^\/(v3\/)?signin\/|^\/AccountChooser|^\/InteractiveLogin/.test(p);
+      loginLog(`Google ${interactive ? 'pede login' : 'só confere a sessão'}: ${p}`);
+      if (!interactive) return;
+    }
     e.preventDefault();
     if (popup && !popup.isDestroyed()) popup.close();
-    startBrowserLogin(tabId);
+    if (service) {
+      loginLog(`login de serviço do Google (experimento): ${new URL(service).host}`);
+      startBrowserLogin(tabId, { keepSite: true, fallbackUrl: service });
+    } else {
+      startBrowserLogin(tabId);
+    }
   };
   wc.on('will-navigate', handler);
   wc.on('will-redirect', handler);
@@ -595,17 +626,20 @@ let browserLogin = null;
 const loginLog = (line) => log('login', line);
 
 // Os sites costumam disparar mais de um pedido ao Google por clique: só o primeiro conta.
-async function startBrowserLogin(tabId) {
+// keepSite e fallbackUrl: veja googleServiceReturn (experimento com serviços do Google).
+async function startBrowserLogin(tabId, { keepSite = false, fallbackUrl } = {}) {
   if (browserLogin?.id === tabId) return;
   const wc = views.get(tabId)?.webContents;
   if (!wc || isLocked(tabId)) return;
   let startUrl;
   try {
     const current = new URL(wc.getURL());
-    if (!/^https:$/.test(current.protocol)) return;
+    if (!/^https:$/.test(current.protocol)) throw new Error('aba sem página https');
     startUrl = current.href; // a página de login do site, como está na aba
   } catch {
-    return;
+    // Aba aberta direto num endereço que redireciona ao login (ainda sem página própria).
+    if (!fallbackUrl) return;
+    startUrl = fallbackUrl;
   }
   const site = new URL(startUrl).host;
   const login = { id: tabId, site, phase: 'browser' };
@@ -615,6 +649,7 @@ async function startBrowserLogin(tabId) {
   broadcast();
   const result = await siteLoginInBrowser({
     startUrl,
+    keepSite,
     profileDir: path.join(app.getPath('userData'), 'GoogleLogin'),
     log: loginLog,
     onClosed: () => {
